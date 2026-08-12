@@ -42,6 +42,25 @@ CP_COLD = 2.2            # kJ/kg-K, quench oil specific heat
 M_DESIGN = 42.0          # kg/s, design mass flow of cracked gas (clean-exchanger baseline)
 M_COLD = 65.0             # kg/s, quench oil flow (assumed in excess / effectively constant)
 
+# ---------------------------------------------------------------
+# Tube-side hydraulic parameters (for pressure drop)
+# ---------------------------------------------------------------
+N_TUBES = 620            # number of tubes
+D_I_CLEAN = 0.0212       # m, clean tube inside diameter (approx 1" 14BWG)
+TUBE_LENGTH = 6.1        # m, tube length (20 ft)
+N_PASSES = 2             # tube-side passes
+RHO_HOT = 12.5           # kg/m^3, cracked gas density at operating T,P (low - hot gas)
+MU_HOT = 2.4e-5          # Pa.s, cracked gas viscosity
+
+DP_LIMIT_KPA = 47.0      # kPa, allowable tube-side pressure drop before the
+                         # downstream compressor suction constraint binds.
+                         # Illustrative: real limit is set by compressor curve
+                         # and upstream furnace outlet pressure.
+
+# Deposit thermal conductivity used to convert fouling resistance Rf into a
+# physical deposit thickness (coke/tar deposit in cracked-gas service).
+K_DEPOSIT = 1.0          # W/mK, illustrative for a coke/tar deposit (literature range ~0.5-1.5)
+
 
 def clean_U():
     """Overall U with no fouling (design condition), W/m^2K."""
@@ -98,3 +117,88 @@ def required_flow_for_spec(U, tol=1e-3, max_iter=200):
         if hi - lo < tol:
             break
     return lo
+
+
+# ---------------------------------------------------------------
+# PRESSURE DROP
+# ---------------------------------------------------------------
+# Fouling does two things, not one. It adds thermal resistance (handled
+# above), but the deposit layer also physically narrows the tube bore,
+# which raises velocity and therefore pressure drop. In many real fouling
+# services the pressure-drop / compressor-suction constraint binds BEFORE
+# the heat-duty constraint does -- so a model that only tracks duty will
+# systematically predict cleaning too late.
+#
+# Deposit thickness is recovered from fouling resistance via the plane-wall
+# approximation  Rf = delta / k_deposit  =>  delta = Rf * k_deposit,
+# which is standard for thin deposits where delta << tube radius.
+
+
+def deposit_thickness(Rf, k_deposit=K_DEPOSIT):
+    """Convert fouling resistance (m^2K/W) to deposit thickness (m)."""
+    return Rf * k_deposit
+
+
+def fouled_diameter(Rf):
+    """Tube inside diameter reduced by deposit on the wall (both sides)."""
+    delta = deposit_thickness(Rf)
+    d = D_I_CLEAN - 2 * delta
+    return max(d, 1e-4)  # guard against non-physical full blockage
+
+
+def friction_factor(Re):
+    """Darcy friction factor. Laminar below 2300, Blasius in turbulent range."""
+    if Re < 2300:
+        return 64.0 / max(Re, 1e-6)
+    return 0.3164 / (Re ** 0.25)   # Blasius, valid ~4e3 < Re < 1e5
+
+
+def tube_side_dp_kpa(m_hot, Rf):
+    """
+    Tube-side pressure drop (kPa) via Darcy-Weisbach, including the
+    velocity increase caused by deposit-narrowed tubes.
+    """
+    d_i = fouled_diameter(Rf)
+    a_flow = np.pi * (d_i ** 2) / 4 * (N_TUBES / N_PASSES)  # per-pass flow area
+    velocity = m_hot / (RHO_HOT * a_flow)
+    Re = RHO_HOT * velocity * d_i / MU_HOT
+    f = friction_factor(Re)
+    l_total = TUBE_LENGTH * N_PASSES
+    dp_pa = f * (l_total / d_i) * (RHO_HOT * velocity ** 2) / 2
+    return dp_pa / 1000.0
+
+
+def max_flow_within_dp_limit(Rf, dp_limit=DP_LIMIT_KPA, tol=1e-3, max_iter=200):
+    """
+    Largest hot-side flow that keeps tube-side dP at or below the limit,
+    given current fouling. Bisection on mass flow.
+    """
+    lo, hi = 0.5, M_DESIGN
+    if tube_side_dp_kpa(hi, Rf) <= dp_limit:
+        return hi  # dP not binding at design flow
+    for _ in range(max_iter):
+        m = (lo + hi) / 2
+        if tube_side_dp_kpa(m, Rf) <= dp_limit:
+            lo = m
+        else:
+            hi = m
+        if hi - lo < tol:
+            break
+    return lo
+
+
+def allowable_flow(Rf):
+    """
+    THE binding-constraint solver.
+
+    The unit can only run at the LOWER of:
+      (a) the flow that still hits the outlet-temperature spec (heat duty), and
+      (b) the flow that stays within the tube-side pressure drop limit.
+
+    Returns (flow, binding_constraint_name).
+    """
+    m_duty = required_flow_for_spec(fouled_U(Rf))
+    m_dp = max_flow_within_dp_limit(Rf)
+    if m_dp < m_duty:
+        return m_dp, "pressure_drop"
+    return m_duty, "heat_duty"
